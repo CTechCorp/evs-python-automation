@@ -450,6 +450,41 @@ class EvsProcess:
         """
         return self.__build_result("SaveApplication", application_file)
 
+    def save_application_template(self, template_file: str, keep_files: list[str] | None = None,
+                                  keep_settings: list[str] | None = None, prompts: dict[str, str] | None = None,
+                                  instructions: str | None = None) -> Any:
+        """
+        Save a copy of the current application as a template to reuse with other data, the same as Save as
+        Template in EVS. The current application is not changed. Any argument left as None takes the default
+        of the Save as Template window. Requires an EVS version that has Save as Template.
+
+        To use a template with new data, load it with load_application (the files it does not keep load
+        empty), then set the file properties of its modules.
+
+        Keyword Arguments:
+        template_file -- the full path of the .evs template to write (required)
+        keep_files -- the files the template keeps, as the application references them or as packaged
+            ('package://name'); every other file is asked for when the template is opened. Packaged files no
+            module names are also kept while a packaged time control file is kept. None keeps Python scripts
+            and files of the application properties only; [] keeps none
+        keep_settings -- the settings the template keeps: 'ApplicationOrigin', 'FootDefinition', 'Bookmarks',
+            'PythonAssets', 'ZScale', 'Explode', 'OutputQuality', 'ApplicationInformation', 'ApplicationColors',
+            'ViewerCamera'; every other setting loads at its default. None keeps all but ApplicationOrigin,
+            FootDefinition, Bookmarks, ApplicationInformation and ViewerCamera; [] keeps none
+        prompts -- the text shown when the template is opened, by file not kept (optional); a file without
+            one is asked for by its type, such as 'Analytical File'
+        instructions -- the instructions shown when the template is opened (optional)
+
+        Returns: The template information written: Description (the instructions), Slots (each file not
+        kept and where it was used) and ResetItems (the settings not kept).
+
+        Raises: ValueError when an option is not valid or the template could not be saved.
+        """
+        options = {key: value for key, value in (('keep_files', keep_files), ('keep_settings', keep_settings),
+                                                 ('prompts', prompts), ('instructions', instructions))
+                   if value is not None}
+        return self.__build_result("SaveApplicationTemplate", template_file, json.dumps(options))
+
     def execute_python_script(self, script_file: str) -> Any:
         """
         Execute a python script within EVS.
