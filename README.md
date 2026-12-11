@@ -54,6 +54,40 @@ except Exception as e:
     print(f"Received exception: {e}")
 ```
 
+## Pausing and Updating Modules
+
+Scripts can use the same Pause Modules, Resume Modules and Update Modules commands as the EVS ribbon, so many
+settings can be changed before the modules run once:
+
+```python
+import evs_automation
+
+with evs_automation.start_new() as evs:
+    # Open the application without running its modules (the same as Open Paused)
+    evs.load_application('C:\\Projects\\my application.evs', paused=True)
+
+    evs.set_module('3d estimation', 'Properties', 'Reach', 500.0)
+    evs.set_module('plume', 'Properties', 'Subsetting Level', 1.0)
+
+    # Resume the modules, then run the ones that are out of date
+    evs.resume_modules()
+    evs.update_modules()
+```
+
+In an application that is already open, `pause_modules()` does the same before the changes.
+
+| Method | Description |
+|---|---|
+| `pause_modules(modules=None)` | Pauses the named modules, or all modules. Returns the names of the modules it paused. |
+| `resume_modules(modules=None)` | Resumes the named modules, or all modules. Runs nothing. Returns the names of the modules it resumed. |
+| `update_modules(modules=None)` | Runs the out-of-date modules (the named ones and the modules upstream of them, or all) and returns when they have run. Returns the names of the modules still out of date. |
+| `get_paused_modules()` | Names of the paused modules. |
+| `get_out_of_date_modules()` | Names of the modules that are out of date (shown in orange). |
+| `can_pause_module(module)` | Whether a module can be paused (it has an Execute button). |
+
+`modules` is the name of one module or a list of names. These methods need a version of EVS that supports
+per-module pausing; an older version raises an error that says so.
+
 ## Contributing
 
 Thank you for considering contributing to this project! We welcome all contributions, from minor fixes to major features. To ensure effective and smooth collaboration, please follow these guidelines:

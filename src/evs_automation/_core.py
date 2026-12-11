@@ -17,6 +17,7 @@ import time
 import json
 import os
 import subprocess
+from collections.abc import Iterable
 from enum import IntFlag
 from typing import Any
 
@@ -390,6 +391,29 @@ class EvsProcess:
         else:
             raise ValueError(res['Error'])
 
+    def __build_newer_result(self, method, call, *args):
+        """
+        Like __build_result, for a request that older EVS versions do not know: their refusal is turned into an
+        error that names the call.
+        """
+        res = self.__request(method, *args)
+        if res['Success']:
+            return res['Value']
+        if res['Error'] in ('Unknown request.', 'Wrong number of arguments'):
+            raise ValueError(f"{call} is not supported by this version of EVS. Update EVS to use it.")
+        raise ValueError(res['Error'])
+
+    @staticmethod
+    def __module_list(modules):
+        """
+        Normalizes a module argument: None for all modules, otherwise a list of module names.
+        """
+        if modules is None:
+            return None
+        if isinstance(modules, str):
+            return [modules]
+        return list(modules)
+
     def _internal_request(self, method, *args):
         """Internal method for use by helper classes like FieldInfo. Not part of the public API."""
         return self.__build_result(method, *args)
@@ -432,13 +456,17 @@ class EvsProcess:
         """
         return self.__build_result("NewApplication")
 
-    def load_application(self, application_file: str) -> Any:
+    def load_application(self, application_file: str, paused: bool = False) -> Any:
         """
         Load an application within EVS.
 
         Keyword Arguments:
         application_file -- the full path to the .evs application (required)
+        paused -- whether to open the application with its modules paused, the same as Open Paused (optional)
+            Defaults to False. Call resume_modules and update_modules to run them later.
         """
+        if paused:
+            return self.__build_newer_result("LoadApplication", "load_application(paused=True)", application_file, True)
         return self.__build_result("LoadApplication", application_file)
 
     def save_application(self, application_file: str) -> Any:
@@ -475,7 +503,7 @@ class EvsProcess:
             one is asked for by its type, such as 'Analytical File'
         instructions -- the instructions shown when the template is opened (optional)
 
-        Returns: The template information written: Description (the instructions), Slots (each file not
+        Returns: The template information written: Version, Instructions, Slots (each file not
         kept and where it was used) and ResetItems (the settings not kept).
 
         Raises: ValueError when an option is not valid or the template could not be saved.
@@ -668,17 +696,75 @@ class EvsProcess:
         result = self.__build_result("GetModulePosition", module)
         return (int(result['X']), int(result['Y']))
 
-    def suspend(self) -> Any:
+    def pause_modules(self, modules: str | Iterable[str] | None = None) -> list[str]:
         """
-        Suspends the execution of the application until a resume is called.
-        """
-        return self.__build_result("Suspend")
+        Pauses modules, the same as Pause Modules. A paused module does not run when its settings or input change;
+        it is shown as out of date instead. Modules that cannot be paused (those without an Execute button) are skipped.
 
-    def resume(self) -> Any:
+        Keyword Arguments:
+        modules -- the name of a module, or a list of module names (optional)
+            Defaults to None, which pauses all modules.
+
+        Returns: The names of the modules that were paused by this call
         """
-        Resumes the execution of the application, causing any suspended operations to run.
+        names = self.__module_list(modules)
+        if names is not None and len(names) == 0:
+            return []
+        return self.__build_newer_result("PauseModules", "pause_modules", *(names or []))
+
+    def resume_modules(self, modules: str | Iterable[str] | None = None) -> list[str]:
         """
-        return self.__build_result("Resume")
+        Resumes paused modules, the same as Resume Modules. Resuming runs nothing: call update_modules to bring the
+        resumed modules up to date.
+
+        Keyword Arguments:
+        modules -- the name of a module, or a list of module names (optional)
+            Defaults to None, which resumes all paused modules.
+
+        Returns: The names of the modules that were resumed by this call
+        """
+        names = self.__module_list(modules)
+        if names is not None and len(names) == 0:
+            return []
+        return self.__build_newer_result("ResumeModules", "resume_modules", *(names or []))
+
+    def update_modules(self, modules: str | Iterable[str] | None = None) -> list[str]:
+        """
+        Runs the modules that are out of date, the same as Update Modules, and returns when they have run. Paused
+        modules are run once and stay paused.
+
+        Keyword Arguments:
+        modules -- the name of a module, or a list of module names (optional)
+            Defaults to None, which updates all modules. When modules are named, the out-of-date modules upstream
+            of them are run as well.
+
+        Returns: The names of the modules that are still out of date (empty when all are up to date)
+        """
+        names = self.__module_list(modules)
+        if names is not None and len(names) == 0:
+            return []
+        return self.__build_newer_result("UpdateModules", "update_modules", *(names or []))
+
+    def get_paused_modules(self) -> list[str]:
+        """
+        Gets the names of the modules that are paused.
+        """
+        return self.__build_newer_result("GetPausedModules", "get_paused_modules")
+
+    def get_out_of_date_modules(self) -> list[str]:
+        """
+        Gets the names of the modules that are out of date (shown in orange).
+        """
+        return self.__build_newer_result("GetOutOfDateModules", "get_out_of_date_modules")
+
+    def can_pause_module(self, module: str) -> bool:
+        """
+        Returns true if a module can be paused, which is when it has an Execute button.
+
+        Keyword Arguments:
+        module -- the name of the module (required)
+        """
+        return self.__build_newer_result("CanPauseModule", "can_pause_module", module)
 
     def refresh(self) -> None:
         """
