@@ -8,7 +8,7 @@ when the EVS instance has an appropriate license.
 Created by: C Tech Development Corporation - https://ctech.com
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from evs_automation._core import (
     CanceledByUser,
