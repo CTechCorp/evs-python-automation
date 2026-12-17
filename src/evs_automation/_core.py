@@ -11,6 +11,7 @@ Created by: C Tech Development Corporation - https://ctech.com
 from contextlib import contextmanager
 import packaging.version                      # Dep: packaging: https://github.com/pypa/packaging
 import win32pipe, win32file, pywintypes       # Dep: pywin32
+import winerror                               # Dep: pywin32
 import winreg                                 # Dep: pywin32
 import psutil                                 # Dep: psutil
 import time
@@ -18,12 +19,145 @@ import json
 import os
 import subprocess
 from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime
 from enum import IntFlag
 from typing import Any
 
 class CanceledByUser(Exception):
     """Raised when a script is canceled by the user"""
     pass
+
+@dataclass(frozen=True)
+class Problem:
+    """
+    Something in an application or a call that EVS refused, changed or cannot check yet.
+
+    Attributes:
+        severity: 'error', 'warning' or 'pending' (an option that cannot be checked until a module has run)
+        code: the kind of problem, such as 'unknown_name', 'no_such_option', 'not_found', 'file' or 'connection'
+        text: the whole problem as text; the first line says what happened
+        module: the name of the module, or an empty string
+        port: the name of the port, or an empty string
+        category: the category of the property, or an empty string
+        property: the name of the property, or an empty string
+        path: where in the value the problem is, such as 'Points[2].X'; empty for the whole value
+        reason: why it happened, or an empty string when the text says it all
+        suggestions: the names that were probably meant, the closest first
+        count: how many entries of a list in the value have the same problem; path is that of the first
+    """
+    severity: str
+    code: str
+    text: str
+    module: str
+    port: str
+    category: str
+    property: str
+    path: str
+    reason: str
+    suggestions: list[str]
+    count: int
+
+    def __str__(self) -> str:
+        return f'{self.severity}: {self.text}'
+
+@dataclass(frozen=True)
+class ReportedProblem:
+    """
+    An error or warning EVS reported.
+
+    Attributes:
+        severity: 'error', 'warning' or 'pending' (an option that cannot be checked yet)
+        source: 'this' when a call of this connection was running, 'other' when a call of another script or
+            connection was, 'evs' when none was
+        text: the text, as in the output log
+        time: when it was reported
+    """
+    severity: str
+    source: str
+    text: str
+    time: datetime
+
+    def __str__(self) -> str:
+        return f'{self.severity}: {self.text}'
+
+class ProblemList(list):
+    """
+    A list of problems. EVS gives a limited number of them.
+
+    Attributes:
+        total: the number of problems, also of those left out
+        is_cut: whether some were left out
+    """
+
+    def __init__(self, problems: Iterable[Any], total: int):
+        super().__init__(problems)
+        self.total = total
+
+    @property
+    def is_cut(self) -> bool:
+        return self.total > len(self)
+
+class EvsValueError(ValueError):
+    """
+    Raised when EVS refuses a value or part of a patch.
+
+    Attributes:
+        problems: a ProblemList of what is wrong
+    """
+
+    def __init__(self, message: str, problems: ProblemList):
+        super().__init__(message)
+        self.problems = problems
+
+def _problem_list(raw: dict | None) -> ProblemList:
+    """Converts the problems of a response; none when it has none."""
+    if raw is None:
+        return ProblemList([], 0)
+    return ProblemList([Problem(p['Severity'], p['Code'], p['Text'], p['Module'], p['Port'], p['Category'], p['Property'],
+                                p['Path'], p['Reason'], p['Suggestions'], p['Count']) for p in raw['Problems']], raw['Total'])
+
+class ProblemTracker:
+    """
+    Tracks the errors and warnings EVS reports from a moment on.
+
+    Do not instantiate this class directly. Use :meth:`EvsProcess.track_problems`.
+    """
+    __slots__ = ('_proc', '_start', '_caller', '_end')
+
+    def __init__(self, proc: 'EvsProcess'):
+        self._proc = proc
+        started = proc._newer_request('TrackProblems', 'track_problems')
+        self._start = started['Start']
+        self._caller = started['Caller']
+        self._end = -1
+
+    def __enter__(self) -> 'ProblemTracker':
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self._proc.wait_for_ready()
+        self._end = self._proc._newer_request('TrackProblems', 'track_problems')['Start']
+
+    def get_problems(self, source: str | None = None) -> ProblemList:
+        """
+        Wait until EVS is done processing, then get the errors and warnings it reported since the start, or up to the
+        end of the with block. Calling it again returns the same ones and any new ones.
+
+        The list has the number of all messages as total. EVS keeps the last 1000, so the oldest can be missing.
+
+        Keyword Arguments:
+        source -- 'this', 'other' or 'evs' to get only the ones from there (optional)
+            Defaults to all: modules that run later because of a call report as 'evs'.
+        """
+        if self._end < 0:
+            self._proc.wait_for_ready()
+        raw = self._proc._newer_request('GetTrackedProblems', 'get_problems', self._start, self._end, self._caller)
+        problems = [ReportedProblem(p['Severity'], p['Source'], p['Text'], datetime.fromisoformat(p['Time'])) for p in raw['Problems']]
+        missing = raw['Total'] - len(problems)
+        if source is not None:
+            problems = [p for p in problems if p.source == source]
+        return ProblemList(problems, len(problems) + missing)
 
 class InterpolationMethod(IntFlag):
     """Enumeration describing interpolation methods used by EVS"""
@@ -368,8 +502,12 @@ class EvsProcess:
         win32file.WriteFile(self.__handle, (msg + "\n").encode('utf-8'))
 
     def __read(self):
-        (success,resp) = win32file.ReadFile(self.__handle, self._bufferSize)
-        return resp.decode('utf-8')
+        (result, resp) = win32file.ReadFile(self.__handle, self._bufferSize)
+        parts = [resp]
+        while result == winerror.ERROR_MORE_DATA:
+            (result, resp) = win32file.ReadFile(self.__handle, self._bufferSize)
+            parts.append(resp)
+        return b''.join(parts).decode('utf-8')
 
     def __send_json(self, pyobj):
         msg = json.dumps(pyobj)
@@ -385,11 +523,18 @@ class EvsProcess:
         return msg
 
     def __build_result(self, method, *args):
-        res = self.__request(method, *args)
+        return self.__result(self.__request(method, *args))
+
+    @staticmethod
+    def __result(res):
+        """
+        Gets the value of a response, or raises its error; EVS gives the problems of a value it refused.
+        """
         if res['Success']:
             return res['Value']
-        else:
-            raise ValueError(res['Error'])
+        if res.get('Problems') is not None:
+            raise EvsValueError(res['Error'], _problem_list(res['Problems']))
+        raise ValueError(res['Error'])
 
     def __build_newer_result(self, method, call, *args):
         """
@@ -417,6 +562,10 @@ class EvsProcess:
     def _internal_request(self, method, *args):
         """Internal method for use by helper classes like FieldInfo. Not part of the public API."""
         return self.__build_result(method, *args)
+
+    def _newer_request(self, method, call, *args):
+        """Internal method for use by helper classes like ProblemTracker. Not part of the public API."""
+        return self.__build_newer_result(method, call, *args)
 
     def get_api_version(self) -> float:
         """
@@ -464,10 +613,34 @@ class EvsProcess:
         application_file -- the full path to the .evs application (required)
         paused -- whether to open the application with its modules paused, the same as Open Paused (optional)
             Defaults to False. Call resume_modules and update_modules to run them later.
+
+        Call get_load_problems afterwards to see what was refused or is missing.
         """
         if paused:
             return self.__build_newer_result("LoadApplication", "load_application(paused=True)", application_file, True)
         return self.__build_result("LoadApplication", application_file)
+
+    def get_load_problems(self) -> ProblemList:
+        """
+        Get what went wrong when the application was last opened, as Problem objects: values that were refused or only
+        partly used, files that were not found, connections that were not made, and options that cannot be checked
+        until a module has run. Also says why a file could not be opened. Empty for a new application.
+        """
+        return _problem_list(self.__build_newer_result("GetLoadProblems", "get_load_problems"))
+
+    def track_problems(self) -> ProblemTracker:
+        """
+        Start to track the errors and warnings EVS reports, such as those of modules that run because of a changed
+        setting.
+
+            with evs.track_problems() as tracker:
+                evs.set_module('volumetrics', 'Processing Settings', 'Soil Density', 1.8)
+            for problem in tracker.get_problems():
+                print(problem)
+
+        Also works without with; get_problems then returns everything up to now.
+        """
+        return ProblemTracker(self)
 
     def save_application(self, application_file: str) -> Any:
         """
@@ -538,6 +711,8 @@ class EvsProcess:
         module -- the name of the module (required)
         category -- the category of the property (required)
         property -- the name of the property to read (required)
+
+        Raises: EvsValueError when a name is wrong; its problems say which, with names that are close.
         """
         return self.__build_result("GetValue", module, '', category, property, False)
 
@@ -549,6 +724,8 @@ class EvsProcess:
         module -- the name of the module (required)
         category -- the category of the property (required)
         property -- the name of the property to read (required)
+
+        Raises: EvsValueError when a name is wrong; its problems say which, with names that are close.
         """
         return self.__build_result("GetValue", module, '', category, property, True)
 
@@ -561,6 +738,8 @@ class EvsProcess:
         port -- the name of the port (required)
         category -- the category of the property (required)
         property -- the name of the property to read (required)
+
+        Raises: EvsValueError when a name is wrong; its problems say which, with names that are close.
         """
         return self.__build_result("GetValue", module, port, category, property, False)
 
@@ -573,6 +752,8 @@ class EvsProcess:
         port -- the name of the port (required)
         category -- the category of the property (required)
         property -- the name of the property to read (required)
+
+        Raises: EvsValueError when a name is wrong; its problems say which, with names that are close.
         """
         return self.__build_result("GetValue", module, port, category, property, True)
 
@@ -585,6 +766,8 @@ class EvsProcess:
         category -- the category of the property (required)
         property -- the name of the property to set (required)
         value -- the new value for the property (required)
+
+        Raises: EvsValueError when EVS refuses the value; its problems say why.
         """
         self.__build_result("SetValue", module, '', category, property, value)
 
@@ -614,6 +797,8 @@ class EvsProcess:
         category -- the category of the property (required)
         property -- the name of the property to set (required)
         value -- the new value for the property (required)
+
+        Raises: EvsValueError when EVS refuses the value; its problems say why.
         """
         self.__build_result("SetValue", module, port, category, property, value)
 
@@ -783,11 +968,13 @@ class EvsProcess:
         """
         return self.__build_result("GetNetworkContentsForMcp", *module_names)
 
-    def patch_network_contents(self, patch_json: str | dict) -> Any:
+    def patch_network_contents(self, patch_json: str | dict) -> ProblemList:
         """
         Apply a partial JSON update to the running network. Sets only the properties present
         in the JSON without clearing or reloading the network. All changes (properties,
-        connections, disconnections) are batched in a single bulk update.
+        connections, disconnections) are batched in a single bulk update: the modules wait until all of
+        them are made, and then run once. An option or a range that is only right after that run is
+        used then, which runs the modules it affects again.
 
         The patch JSON should use the same structure as get_network_contents_for_mcp output:
         {
@@ -803,10 +990,18 @@ class EvsProcess:
 
         Keyword Arguments:
         patch_json -- JSON string or dict containing the properties to update (required)
+
+        Returns: A ProblemList of the options that cannot be checked yet, such as those of a paused module;
+        usually empty.
+
+        Raises: EvsValueError when something in the patch was refused; its problems say what. Everything else
+        in the patch is applied.
         """
         if isinstance(patch_json, dict):
             patch_json = json.dumps(patch_json)
-        return self.__build_result("PatchNetworkContents", patch_json)
+        res = self.__request("PatchNetworkContents", patch_json)
+        self.__result(res)
+        return _problem_list(res.get('Problems'))
 
     def get_field_info(self, module: str, port: str) -> 'FieldInfo':
         """
