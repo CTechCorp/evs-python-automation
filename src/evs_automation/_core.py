@@ -957,16 +957,16 @@ class EvsProcess:
         """
         self.__build_result("Refresh")
 
-    def get_network_contents_for_mcp(self, *module_names: str) -> Any:
+    def get_network_contents(self, *module_names: str) -> Any:
         """
-        Get the current network contents in MCP format (non-default property values only, no path relativization).
+        Get the settings of the current application that differ from the defaults, with full file paths.
 
         Keyword Arguments:
         *module_names -- optional module display names to filter to specific modules.
             Pass no arguments to get all modules and application properties.
             Pass 'Application Properties' or 'application_properties' to get only application properties.
         """
-        return self.__build_result("GetNetworkContentsForMcp", *module_names)
+        return self.__build_newer_result("GetNetworkContents", "get_network_contents", *module_names)
 
     def patch_network_contents(self, patch_json: str | dict) -> ProblemList:
         """
@@ -976,7 +976,7 @@ class EvsProcess:
         them are made, and then run once. An option or a range that is only right after that run is
         used then, which runs the modules it affects again.
 
-        The patch JSON should use the same structure as get_network_contents_for_mcp output:
+        The patch JSON should use the same structure as get_network_contents output:
         {
             "ApplicationProperties": { "Properties": { "Category": { "Property": value } } },
             "Modules": { "module_name": { "Properties": { ... }, "Renderables": { ... } } },

@@ -56,8 +56,8 @@ except Exception as e:
 
 ## Pausing and Updating Modules
 
-Scripts can use the same Pause Modules, Resume Modules and Update Modules commands as the EVS ribbon, so many
-settings can be changed before the modules run once:
+Scripts can use the same Pause Modules, Resume Modules and Update Modules commands as the toolbar of the
+Application window, so many settings can be changed before the modules run once:
 
 ```python
 import evs_automation
