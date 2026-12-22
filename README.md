@@ -56,8 +56,8 @@ except Exception as e:
 
 ## Pausing and Updating Modules
 
-Scripts can use the same Pause Modules, Resume Modules and Update Modules commands as the EVS ribbon, so many
-settings can be changed before the modules run once:
+Scripts can use the same Pause Modules, Resume Modules and Update Modules commands as the toolbar of the
+Application window, so many settings can be changed before the modules run once:
 
 ```python
 import evs_automation
@@ -66,8 +66,8 @@ with evs_automation.start_new() as evs:
     # Open the application without running its modules (the same as Open Paused)
     evs.load_application('C:\\Projects\\my application.evs', paused=True)
 
-    evs.set_module('3d estimation', 'Properties', 'Reach', 500.0)
-    evs.set_module('plume', 'Properties', 'Subsetting Level', 1.0)
+    evs.set_module('3d estimation', 'Krig Settings', 'Reach', {'Linked': False, 'Value': 500.0})
+    evs.set_module('plume', 'Data Processing', 'Subsetting Level', 1.0)
 
     # Resume the modules, then run the ones that are out of date
     evs.resume_modules()
