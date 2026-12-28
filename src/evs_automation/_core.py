@@ -18,15 +18,65 @@ import time
 import json
 import os
 import subprocess
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from enum import IntFlag
-from typing import Any
+from enum import IntFlag, StrEnum
+from typing import Any, NamedTuple, NotRequired, TypedDict
 
 class CanceledByUser(Exception):
     """Raised when a script is canceled by the user"""
     pass
+
+class Severity(StrEnum):
+    """How serious a problem is. A member equals its text, such as 'error'."""
+    ERROR = 'error'
+    WARNING = 'warning'
+    PENDING = 'pending'
+    """An option that cannot be checked until a module has run"""
+
+class ProblemSource(StrEnum):
+    """What ran in EVS when a problem was reported. A member equals its text, such as 'this'."""
+    THIS = 'this'
+    """A call of this connection"""
+    OTHER = 'other'
+    """A call of another script or connection"""
+    EVS = 'evs'
+    """No call, such as a module that runs later because of one"""
+
+class ProblemCode(StrEnum):
+    """
+    The kinds of problems. A member equals its text, such as 'not_found'. A later EVS can report a code that is not
+    here, so the code of a Problem is a str to compare with these.
+    """
+    WRONG_FORM = 'wrong_form'
+    """The value is of another type, or has none of the forms its schema allows"""
+    UNKNOWN_NAME = 'unknown_name'
+    """The value holds a name that it does not have"""
+    MISSING_NAME = 'missing_name'
+    """A name the value requires is absent"""
+    NO_SUCH_OPTION = 'no_such_option'
+    """The value is an index without an option"""
+    OPTIONS_NOT_KNOWN = 'options_not_known'
+    """The value is an index into options that are not known yet"""
+    NOT_ACCEPTED = 'not_accepted'
+    """The value has a right form, but EVS does not accept it"""
+    NOT_FOUND = 'not_found'
+    """There is no such module, port, category or property"""
+    PRESENTATION_MODE = 'presentation_mode'
+    """The property cannot be set in a presentation"""
+    FILE = 'file'
+    """A file was not found, was found elsewhere, or cannot be read"""
+    MODULE = 'module'
+    """A module cannot be loaded, or is deprecated"""
+    CONNECTION = 'connection'
+    """A connection cannot be made or removed"""
+    MIGRATION = 'migration'
+    """An application of an earlier version was not converted completely"""
+    REPEATED_NAME = 'repeated_name'
+    """A name is in the same place of an application more than once, so only the last one counts"""
+    OTHER = 'other'
+    """Anything else"""
 
 @dataclass(frozen=True)
 class Problem:
@@ -34,8 +84,8 @@ class Problem:
     Something in an application or a call that EVS refused, changed or cannot check yet.
 
     Attributes:
-        severity: 'error', 'warning' or 'pending' (an option that cannot be checked until a module has run)
-        code: the kind of problem, such as 'unknown_name', 'no_such_option', 'not_found', 'file' or 'connection'
+        severity: how serious it is, a Severity
+        code: the kind of problem, to compare with a ProblemCode
         text: the whole problem as text; the first line says what happened
         module: the name of the module, or an empty string
         port: the name of the port, or an empty string
@@ -46,7 +96,7 @@ class Problem:
         suggestions: the names that were probably meant, the closest first
         count: how many entries of a list in the value have the same problem; path is that of the first
     """
-    severity: str
+    severity: Severity
     code: str
     text: str
     module: str
@@ -67,21 +117,20 @@ class ReportedProblem:
     An error or warning EVS reported.
 
     Attributes:
-        severity: 'error', 'warning' or 'pending' (an option that cannot be checked yet)
-        source: 'this' when a call of this connection was running, 'other' when a call of another script or
-            connection was, 'evs' when none was
+        severity: how serious it is, a Severity
+        source: what ran when it was reported, a ProblemSource
         text: the text, as in the output log
         time: when it was reported
     """
-    severity: str
-    source: str
+    severity: Severity
+    source: ProblemSource
     text: str
     time: datetime
 
     def __str__(self) -> str:
         return f'{self.severity}: {self.text}'
 
-class ProblemList(list):
+class ProblemList[T](list[T]):
     """
     A list of problems. EVS gives a limited number of them.
 
@@ -90,9 +139,9 @@ class ProblemList(list):
         is_cut: whether some were left out
     """
 
-    def __init__(self, problems: Iterable[Any], total: int):
+    def __init__(self, problems: Iterable[T], total: int):
         super().__init__(problems)
-        self.total = total
+        self.total: int = total
 
     @property
     def is_cut(self) -> bool:
@@ -106,15 +155,15 @@ class EvsValueError(ValueError):
         problems: a ProblemList of what is wrong
     """
 
-    def __init__(self, message: str, problems: ProblemList):
+    def __init__(self, message: str, problems: ProblemList[Problem]):
         super().__init__(message)
-        self.problems = problems
+        self.problems: ProblemList[Problem] = problems
 
-def _problem_list(raw: dict | None) -> ProblemList:
+def _problem_list(raw: dict | None) -> ProblemList[Problem]:
     """Converts the problems of a response; none when it has none."""
     if raw is None:
         return ProblemList([], 0)
-    return ProblemList([Problem(p['Severity'], p['Code'], p['Text'], p['Module'], p['Port'], p['Category'], p['Property'],
+    return ProblemList([Problem(Severity(p['Severity']), p['Code'], p['Text'], p['Module'], p['Port'], p['Category'], p['Property'],
                                 p['Path'], p['Reason'], p['Suggestions'], p['Count']) for p in raw['Problems']], raw['Total'])
 
 class ProblemTracker:
@@ -139,7 +188,7 @@ class ProblemTracker:
         self._proc.wait_for_ready()
         self._end = self._proc._newer_request('TrackProblems', 'track_problems')['Start']
 
-    def get_problems(self, source: str | None = None) -> ProblemList:
+    def get_problems(self, source: ProblemSource | str | None = None) -> ProblemList[ReportedProblem]:
         """
         Wait until EVS is done processing, then get the errors and warnings it reported since the start, or up to the
         end of the with block. Calling it again returns the same ones and any new ones.
@@ -147,17 +196,82 @@ class ProblemTracker:
         The list has the number of all messages as total. EVS keeps the last 1000, so the oldest can be missing.
 
         Keyword Arguments:
-        source -- 'this', 'other' or 'evs' to get only the ones from there (optional)
-            Defaults to all: modules that run later because of a call report as 'evs'.
+        source -- a ProblemSource to get only the ones from there (optional)
+            Defaults to all: modules that run later because of a call report as ProblemSource.EVS.
+
+        Raises: ValueError when source is not a ProblemSource.
         """
+        if source is not None:
+            source = ProblemSource(source)
         if self._end < 0:
             self._proc.wait_for_ready()
         raw = self._proc._newer_request('GetTrackedProblems', 'get_problems', self._start, self._end, self._caller)
-        problems = [ReportedProblem(p['Severity'], p['Source'], p['Text'], datetime.fromisoformat(p['Time'])) for p in raw['Problems']]
+        problems = [ReportedProblem(Severity(p['Severity']), ProblemSource(p['Source']), p['Text'], datetime.fromisoformat(p['Time'])) for p in raw['Problems']]
         missing = raw['Total'] - len(problems)
         if source is not None:
-            problems = [p for p in problems if p.source == source]
+            problems = [p for p in problems if p.source is source]
         return ProblemList(problems, len(problems) + missing)
+
+class TemplateSetting(StrEnum):
+    """
+    The settings a template can keep, for save_application_template. A member equals its text, such as 'ZScale'.
+    """
+    APPLICATION_ORIGIN = 'ApplicationOrigin'
+    FOOT_DEFINITION = 'FootDefinition'
+    BOOKMARKS = 'Bookmarks'
+    PYTHON_ASSETS = 'PythonAssets'
+    Z_SCALE = 'ZScale'
+    EXPLODE = 'Explode'
+    OUTPUT_QUALITY = 'OutputQuality'
+    APPLICATION_INFORMATION = 'ApplicationInformation'
+    APPLICATION_COLORS = 'ApplicationColors'
+    VIEWER_CAMERA = 'ViewerCamera'
+    DATA_SETTINGS = 'DataSettings'
+    """Sizes, positions and ranges that modules take from their data"""
+
+class TemplateFileUsage(TypedDict):
+    """A property a file of a template was used in"""
+    Module: NotRequired[str]
+    """The name of the module; absent for the application properties"""
+    Category: str
+    Property: str
+    Index: NotRequired[int]
+    """The place in a list of files; absent for a single file"""
+
+class TemplateSlot(TypedDict):
+    """A file a template does not keep, and asks for when it is opened"""
+    Id: str
+    Description: str
+    """What the user is asked for"""
+    OriginalFile: str
+    """The name of the file, without its folder"""
+    Filter: str
+    """The file dialog filter; empty for any file"""
+    Usages: list[TemplateFileUsage]
+
+class TemplateInformation(TypedDict):
+    """What save_application_template wrote"""
+    Version: int
+    Instructions: str
+    Slots: list[TemplateSlot]
+    ResetItems: list[str]
+    """The settings not kept, by the text of their TemplateSetting"""
+    KeptModuleSettings: list[str]
+    ResetModuleSettings: list[str]
+    """The module settings not kept"""
+
+class ApplicationInformation(TypedDict):
+    """Basic information about the current application"""
+    Author: str
+    Organization: str
+    Filename: str
+    ExecutingScript: str | None
+    """The file of the running script; empty when none runs, None when it is not saved yet"""
+
+class ModulePosition(NamedTuple):
+    """The position of a module in the Application window"""
+    x: int
+    y: int
 
 class InterpolationMethod(IntFlag):
     """Enumeration describing interpolation methods used by EVS"""
@@ -216,7 +330,11 @@ def find_install_path(preferred_version: str | None = None, prefer_development: 
                     else:
                         continue
                 else:
-                    v = packaging.version.Version(version)
+                    try:
+                        v = packaging.version.Version(version)
+                    except packaging.version.InvalidVersion:
+                        # Another product, such as the preview handlers
+                        continue
                     if version == preferred_version:
                         max_version = v
                         max_version_key_name = skey_name
@@ -573,14 +691,14 @@ class EvsProcess:
         """
         return self.__build_result("Version")
 
-    def wait_for_ready(self) -> Any:
+    def wait_for_ready(self) -> str:
         """
         Wait until EVS is done processing. This is recommended after all initial
         connections and any load application or run script calls.
         """
         return self.__build_result("WaitForReady")
 
-    def shutdown(self) -> Any:
+    def shutdown(self) -> str:
         """
         Ask EVS to shut down.
         """
@@ -598,14 +716,14 @@ class EvsProcess:
         self.__pid = None
         return True
 
-    def new_application(self) -> Any:
+    def new_application(self) -> str:
         """
         Clear the current network and reset to a blank application with default
         application properties and a viewer module.
         """
         return self.__build_result("NewApplication")
 
-    def load_application(self, application_file: str, paused: bool = False) -> Any:
+    def load_application(self, application_file: str | os.PathLike[str], paused: bool = False) -> str:
         """
         Load an application within EVS.
 
@@ -616,11 +734,12 @@ class EvsProcess:
 
         Call get_load_problems afterwards to see what was refused or is missing.
         """
+        application_file = os.fspath(application_file)
         if paused:
             return self.__build_newer_result("LoadApplication", "load_application(paused=True)", application_file, True)
         return self.__build_result("LoadApplication", application_file)
 
-    def get_load_problems(self) -> ProblemList:
+    def get_load_problems(self) -> ProblemList[Problem]:
         """
         Get what went wrong when the application was last opened, as Problem objects: values that were refused or only
         partly used, files that were not found, connections that were not made, and options that cannot be checked
@@ -642,18 +761,19 @@ class EvsProcess:
         """
         return ProblemTracker(self)
 
-    def save_application(self, application_file: str) -> Any:
+    def save_application(self, application_file: str | os.PathLike[str]) -> bool:
         """
         Save the current application within EVS.
 
         Keyword Arguments:
         application_file -- the full path to save the .evs application to (required)
         """
-        return self.__build_result("SaveApplication", application_file)
+        return self.__build_result("SaveApplication", os.fspath(application_file))
 
-    def save_application_template(self, template_file: str, keep_files: list[str] | None = None,
-                                  keep_settings: list[str] | None = None, prompts: dict[str, str] | None = None,
-                                  instructions: str | None = None) -> Any:
+    def save_application_template(self, template_file: str | os.PathLike[str], keep_files: Sequence[str] | None = None,
+                                  keep_settings: Sequence[TemplateSetting | str] | None = None, prompts: dict[str, str] | None = None,
+                                  instructions: str | None = None,
+                                  keep_module_settings: Sequence[str] | None = None) -> TemplateInformation:
         """
         Save a copy of the current application as a template to reuse with other data, the same as Save as
         Template in EVS. The current application is not changed. Any argument left as None takes the default
@@ -668,34 +788,42 @@ class EvsProcess:
             ('package://name'); every other file is asked for when the template is opened. Packaged files no
             module names are also kept while a packaged time control file is kept. None keeps Python scripts
             and files of the application properties only; [] keeps none
-        keep_settings -- the settings the template keeps: 'ApplicationOrigin', 'FootDefinition', 'Bookmarks',
-            'PythonAssets', 'ZScale', 'Explode', 'OutputQuality', 'ApplicationInformation', 'ApplicationColors',
-            'ViewerCamera'; every other setting loads at its default. None keeps all but ApplicationOrigin,
-            FootDefinition, Bookmarks, ApplicationInformation and ViewerCamera; [] keeps none
+        keep_settings -- the settings the template keeps, as TemplateSetting; every other setting loads at its
+            default. None keeps all but APPLICATION_ORIGIN, FOOT_DEFINITION, BOOKMARKS, APPLICATION_INFORMATION,
+            VIEWER_CAMERA and DATA_SETTINGS; [] keeps none
         prompts -- the text shown when the template is opened, by file not kept (optional); a file without
             one is asked for by its type, such as 'Analytical File'
         instructions -- the instructions shown when the template is opened (optional)
+        keep_module_settings -- the subsetting levels, and the things made at the site of the data such as
+            drawn lines, that the template keeps, by module and property: 'plume: Subsetting Level',
+            'intersection: Subset List#2' for the second entry of a list, or 'draw lines: Line List'. Every
+            other level is calculated from the new data, and the other things are left out. None keeps the
+            levels of Layer Thickness, Thickness and Depth and of data that is not known, and the things of a
+            module whose files are all kept; [] keeps none. Only levels that have been set, and lists that are
+            not empty, can be named. Requires an EVS version that knows this option; an older one refuses it
 
-        Returns: The template information written: Version, Instructions, Slots (each file not
-        kept and where it was used) and ResetItems (the settings not kept).
+        Returns: The template information written, a TemplateInformation: Version, Instructions, Slots (each file not
+        kept and where it was used), ResetItems (the settings not kept), and KeptModuleSettings and
+        ResetModuleSettings (the module settings kept and not kept).
 
         Raises: ValueError when an option is not valid or the template could not be saved.
         """
         options = {key: value for key, value in (('keep_files', keep_files), ('keep_settings', keep_settings),
-                                                 ('prompts', prompts), ('instructions', instructions))
+                                                 ('prompts', prompts), ('instructions', instructions),
+                                                 ('keep_module_settings', keep_module_settings))
                    if value is not None}
-        return self.__build_result("SaveApplicationTemplate", template_file, json.dumps(options))
+        return self.__build_result("SaveApplicationTemplate", os.fspath(template_file), json.dumps(options))
 
-    def execute_python_script(self, script_file: str) -> Any:
+    def execute_python_script(self, script_file: str | os.PathLike[str]) -> str:
         """
         Execute a python script within EVS.
 
         Keyword Arguments:
         script_file -- the full path to the .py script (required)
         """
-        return self.__build_result("ExecuteScript", script_file)
+        return self.__build_result("ExecuteScript", os.fspath(script_file))
 
-    def get_application_info(self) -> dict[str, str]:
+    def get_application_info(self) -> ApplicationInformation:
         """
         Gets basic information about the current application.
 
@@ -869,17 +997,17 @@ class EvsProcess:
         """
         return self.__build_result("InstanceModule", module, suggested_name, x, y)
 
-    def get_module_position(self, module: str) -> tuple[int, int]:
+    def get_module_position(self, module: str) -> ModulePosition:
         """
         Gets the position of a module.
 
         Keyword Arguments:
         module -- the module (required)
 
-        Returns: A tuple containing the (x, y) coordinate
+        Returns: A ModulePosition, the (x, y) tuple with the names x and y
         """
         result = self.__build_result("GetModulePosition", module)
-        return (int(result['X']), int(result['Y']))
+        return ModulePosition(int(result['X']), int(result['Y']))
 
     def pause_modules(self, modules: str | Iterable[str] | None = None) -> list[str]:
         """
@@ -968,7 +1096,7 @@ class EvsProcess:
         """
         return self.__build_newer_result("GetNetworkContents", "get_network_contents", *module_names)
 
-    def patch_network_contents(self, patch_json: str | dict) -> ProblemList:
+    def patch_network_contents(self, patch_json: str | dict[str, Any]) -> ProblemList[Problem]:
         """
         Apply a partial JSON update to the running network. Sets only the properties present
         in the JSON without clearing or reloading the network. All changes (properties,
@@ -1153,7 +1281,7 @@ class EvsProcess:
 
 
 @contextmanager
-def start_new(auto_shutdown: bool = True, timeout: int = 300, auto_wait_for_ready: bool = True, start_minimized: bool = False):
+def start_new(auto_shutdown: bool = True, timeout: int = 300, auto_wait_for_ready: bool = True, start_minimized: bool = False) -> Iterator[EvsProcess]:
     """
     Start a new instance of EVS, and connect to it.
 
@@ -1187,7 +1315,7 @@ def start_new(auto_shutdown: bool = True, timeout: int = 300, auto_wait_for_read
         proc.close()
 
 @contextmanager
-def connect_to_existing(pid: int = -1, auto_shutdown: bool = False, timeout: int = 60, auto_wait_for_ready: bool = True):
+def connect_to_existing(pid: int = -1, auto_shutdown: bool = False, timeout: int = 60, auto_wait_for_ready: bool = True) -> Iterator[EvsProcess]:
     """
     Connect to an existing, running instance of EVS.
 
