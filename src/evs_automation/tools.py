@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from evs_automation._core import ProblemList, _problem_list, find_install_path
+from evs_automation._core import Problem, ProblemList, _problem_list, find_install_path
 
 __all__ = [
     "ApplicationInfo",
@@ -46,8 +46,8 @@ class ToolError(RuntimeError):
 
     def __init__(self, message: str, status: FormatStatus | None = None, messages: Iterable[str] = ()):
         super().__init__(message)
-        self.status = status
-        self.messages = list(messages)
+        self.status: FormatStatus | None = status
+        self.messages: list[str] = list(messages)
 
 @dataclass(frozen=True)
 class ApplicationInfo:
@@ -101,13 +101,13 @@ class ValidationResult:
         file_version: the version of the file format
         messages: what the migration of an older application reported
     """
-    problems: ProblemList
+    problems: ProblemList[Problem]
     not_checked: list[UncheckedItem]
     status: FormatStatus
     file_version: float
     messages: list[str]
 
-def get_application_info(path: str | os.PathLike, preferred_version: str | None = None, prefer_development: bool = False) -> ApplicationInfo:
+def get_application_info(path: str | os.PathLike[str], preferred_version: str | None = None, prefer_development: bool = False) -> ApplicationInfo:
     """
     Tell which format an application has and which EVS saved it, without checking it.
 
@@ -122,7 +122,7 @@ def get_application_info(path: str | os.PathLike, preferred_version: str | None 
     return ApplicationInfo(FormatStatus(raw['Status']), raw['FileVersion'], raw['CurrentFileVersion'], raw['EvsVersion'],
                            raw['IsTemplate'], raw['IsPresentation'], raw['Reason'])
 
-def validate_application(path: str | os.PathLike, preferred_version: str | None = None, prefer_development: bool = False) -> ValidationResult:
+def validate_application(path: str | os.PathLike[str], preferred_version: str | None = None, prefer_development: bool = False) -> ValidationResult:
     """
     Check an application (.evs) without starting EVS or changing the file. An older one is migrated in memory.
 
@@ -135,7 +135,7 @@ def validate_application(path: str | os.PathLike, preferred_version: str | None 
     """
     return _validation_result(_run(['validate', os.fspath(path)], preferred_version, prefer_development))
 
-def validate_network(network: str | dict, application_folder: str | os.PathLike, preferred_version: str | None = None,
+def validate_network(network: str | dict[str, Any], application_folder: str | os.PathLike[str], preferred_version: str | None = None,
                      prefer_development: bool = False) -> ValidationResult:
     """
     Check a network before it is in an application.
@@ -151,7 +151,7 @@ def validate_network(network: str | dict, application_folder: str | os.PathLike,
     text = network if isinstance(network, str) else json.dumps(network)
     return _validation_result(_run(['validate', '--stdin', '--app-folder', os.fspath(application_folder)], preferred_version, prefer_development, text))
 
-def migrate_application(source: str | os.PathLike, destination: str | os.PathLike, preferred_version: str | None = None,
+def migrate_application(source: str | os.PathLike[str], destination: str | os.PathLike[str], preferred_version: str | None = None,
                         prefer_development: bool = False) -> list[str]:
     """
     Bring an application (.evs) to the format of the installed EVS and write it to a file. Returns the messages of the migration.

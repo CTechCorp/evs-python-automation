@@ -88,6 +88,24 @@ In an application that is already open, `pause_modules()` does the same before t
 `modules` is the name of one module or a list of names. These methods need a version of EVS that supports
 per-module pausing; an older version raises an error that says so.
 
+## Names Instead of Text
+
+Fixed values have enumerations, which editors complete: `Severity`, `ProblemCode`, `ProblemSource` and
+`TemplateSetting`. Each member equals its text, so `'error'` works as well as `Severity.ERROR`:
+
+```python
+from evs_automation import ProblemCode, TemplateSetting
+
+for problem in evs.get_load_problems():
+    if problem.code == ProblemCode.FILE:
+        print(problem.text)
+
+evs.save_application_template('C:\\Projects\\template.evs',
+                              keep_settings=[TemplateSetting.Z_SCALE, TemplateSetting.EXPLODE])
+```
+
+The methods that open, save or run a file take a `pathlib.Path` as well as text.
+
 ## Checking Applications Without Starting EVS
 
 The `evs_automation.tools` module checks and migrates application files with the command-line tool of an EVS
