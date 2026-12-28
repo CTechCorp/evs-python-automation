@@ -88,6 +88,33 @@ In an application that is already open, `pause_modules()` does the same before t
 `modules` is the name of one module or a list of names. These methods need a version of EVS that supports
 per-module pausing; an older version raises an error that says so.
 
+## Checking Applications Without Starting EVS
+
+The `evs_automation.tools` module checks and migrates application files with the command-line tool of an EVS
+installation. It starts no EVS and never changes the file it reads:
+
+```python
+from evs_automation import tools
+
+result = tools.validate_application('C:\\Projects\\my application.evs')
+for problem in result.problems:
+    print(problem)
+
+info = tools.get_application_info('C:\\Projects\\old application.evs')
+if info.status == tools.FormatStatus.OLDER:
+    tools.migrate_application('C:\\Projects\\old application.evs', 'C:\\Projects\\new application.evs')
+```
+
+| Function | Description |
+|---|---|
+| `get_application_info(path)` | The format of a file (a `FormatStatus`: `CURRENT`, `OLDER`, `NEWER` or `UNREADABLE`) and the EVS version that saved it. |
+| `validate_application(path)` | The problems of an application, and what cannot be checked without running it. |
+| `validate_network(network, application_folder)` | The same for a network that is not in a file yet. |
+| `migrate_application(source, destination)` | Brings an application to the current format and writes it to a file. |
+
+These functions need a version of EVS that includes `EvsDataTools` with these commands; an older version raises an
+error that says so.
+
 ## Contributing
 
 Thank you for considering contributing to this project! We welcome all contributions, from minor fixes to major features. To ensure effective and smooth collaboration, please follow these guidelines:

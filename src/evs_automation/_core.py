@@ -21,12 +21,19 @@ import subprocess
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
-from enum import IntFlag
+from enum import IntFlag, StrEnum
 from typing import Any
 
 class CanceledByUser(Exception):
     """Raised when a script is canceled by the user"""
     pass
+
+class Severity(StrEnum):
+    """How serious a problem is. A member equals its text, such as 'error'."""
+    ERROR = 'error'
+    WARNING = 'warning'
+    PENDING = 'pending'
+    """An option that cannot be checked until a module has run"""
 
 @dataclass(frozen=True)
 class Problem:
@@ -34,7 +41,7 @@ class Problem:
     Something in an application or a call that EVS refused, changed or cannot check yet.
 
     Attributes:
-        severity: 'error', 'warning' or 'pending' (an option that cannot be checked until a module has run)
+        severity: how serious it is, a Severity
         code: the kind of problem, such as 'unknown_name', 'no_such_option', 'not_found', 'file' or 'connection'
         text: the whole problem as text; the first line says what happened
         module: the name of the module, or an empty string
@@ -46,7 +53,7 @@ class Problem:
         suggestions: the names that were probably meant, the closest first
         count: how many entries of a list in the value have the same problem; path is that of the first
     """
-    severity: str
+    severity: Severity
     code: str
     text: str
     module: str
@@ -67,13 +74,13 @@ class ReportedProblem:
     An error or warning EVS reported.
 
     Attributes:
-        severity: 'error', 'warning' or 'pending' (an option that cannot be checked yet)
+        severity: how serious it is, a Severity
         source: 'this' when a call of this connection was running, 'other' when a call of another script or
             connection was, 'evs' when none was
         text: the text, as in the output log
         time: when it was reported
     """
-    severity: str
+    severity: Severity
     source: str
     text: str
     time: datetime
@@ -114,7 +121,7 @@ def _problem_list(raw: dict | None) -> ProblemList:
     """Converts the problems of a response; none when it has none."""
     if raw is None:
         return ProblemList([], 0)
-    return ProblemList([Problem(p['Severity'], p['Code'], p['Text'], p['Module'], p['Port'], p['Category'], p['Property'],
+    return ProblemList([Problem(Severity(p['Severity']), p['Code'], p['Text'], p['Module'], p['Port'], p['Category'], p['Property'],
                                 p['Path'], p['Reason'], p['Suggestions'], p['Count']) for p in raw['Problems']], raw['Total'])
 
 class ProblemTracker:
@@ -153,7 +160,7 @@ class ProblemTracker:
         if self._end < 0:
             self._proc.wait_for_ready()
         raw = self._proc._newer_request('GetTrackedProblems', 'get_problems', self._start, self._end, self._caller)
-        problems = [ReportedProblem(p['Severity'], p['Source'], p['Text'], datetime.fromisoformat(p['Time'])) for p in raw['Problems']]
+        problems = [ReportedProblem(Severity(p['Severity']), p['Source'], p['Text'], datetime.fromisoformat(p['Time'])) for p in raw['Problems']]
         missing = raw['Total'] - len(problems)
         if source is not None:
             problems = [p for p in problems if p.source == source]
@@ -216,7 +223,11 @@ def find_install_path(preferred_version: str | None = None, prefer_development: 
                     else:
                         continue
                 else:
-                    v = packaging.version.Version(version)
+                    try:
+                        v = packaging.version.Version(version)
+                    except packaging.version.InvalidVersion:
+                        # Another product, such as the preview handlers
+                        continue
                     if version == preferred_version:
                         max_version = v
                         max_version_key_name = skey_name
@@ -653,7 +664,8 @@ class EvsProcess:
 
     def save_application_template(self, template_file: str, keep_files: list[str] | None = None,
                                   keep_settings: list[str] | None = None, prompts: dict[str, str] | None = None,
-                                  instructions: str | None = None) -> Any:
+                                  instructions: str | None = None,
+                                  keep_module_settings: list[str] | None = None) -> Any:
         """
         Save a copy of the current application as a template to reuse with other data, the same as Save as
         Template in EVS. The current application is not changed. Any argument left as None takes the default
@@ -670,19 +682,29 @@ class EvsProcess:
             and files of the application properties only; [] keeps none
         keep_settings -- the settings the template keeps: 'ApplicationOrigin', 'FootDefinition', 'Bookmarks',
             'PythonAssets', 'ZScale', 'Explode', 'OutputQuality', 'ApplicationInformation', 'ApplicationColors',
-            'ViewerCamera'; every other setting loads at its default. None keeps all but ApplicationOrigin,
-            FootDefinition, Bookmarks, ApplicationInformation and ViewerCamera; [] keeps none
+            'ViewerCamera', 'DataSettings' (sizes, positions and ranges that modules take from their data);
+            every other setting loads at its default. None keeps all but ApplicationOrigin, FootDefinition,
+            Bookmarks, ApplicationInformation, ViewerCamera and DataSettings; [] keeps none
         prompts -- the text shown when the template is opened, by file not kept (optional); a file without
             one is asked for by its type, such as 'Analytical File'
         instructions -- the instructions shown when the template is opened (optional)
+        keep_module_settings -- the subsetting levels, and the things made at the site of the data such as
+            drawn lines, that the template keeps, by module and property: 'plume: Subsetting Level',
+            'intersection: Subset List#2' for the second entry of a list, or 'draw lines: Line List'. Every
+            other level is calculated from the new data, and the other things are left out. None keeps the
+            levels of Layer Thickness, Thickness and Depth and of data that is not known, and the things of a
+            module whose files are all kept; [] keeps none. Only levels that have been set, and lists that are
+            not empty, can be named. Requires an EVS version that knows this option; an older one refuses it
 
         Returns: The template information written: Version, Instructions, Slots (each file not
-        kept and where it was used) and ResetItems (the settings not kept).
+        kept and where it was used), ResetItems (the settings not kept), and KeptModuleSettings and
+        ResetModuleSettings (the module settings kept and not kept).
 
         Raises: ValueError when an option is not valid or the template could not be saved.
         """
         options = {key: value for key, value in (('keep_files', keep_files), ('keep_settings', keep_settings),
-                                                 ('prompts', prompts), ('instructions', instructions))
+                                                 ('prompts', prompts), ('instructions', instructions),
+                                                 ('keep_module_settings', keep_module_settings))
                    if value is not None}
         return self.__build_result("SaveApplicationTemplate", template_file, json.dumps(options))
 
